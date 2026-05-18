@@ -1,0 +1,246 @@
+name: Validation Evidence Pipeline
+
+on:
+  push:
+    branches: ["main", "develop", "release/**"]
+  pull_request:
+    branches: ["main"]
+
+env:
+  NODE_VERSION: "20"
+  PYTHON_VERSION: "3.11"
+  REPORT_DIR: validation-reports
+
+jobs:
+  # ─── Checkpoint 1: Static Analysis & Linting ────────────────────────────────
+  static-analysis:
+    name: "CP1 - Static Analysis"
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: "npm"
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Run ESLint (code quality)
+        run: |
+          mkdir -p ${{ env.REPORT_DIR }}/static
+          npx eslint . --format json \
+            --output-file ${{ env.REPORT_DIR }}/static/eslint-report.json || true
+          npx eslint . --format html \
+            --output-file ${{ env.REPORT_DIR }}/static/eslint-report.html || true
+
+      - name: Run dependency audit
+        run: |
+          npm audit --json > ${{ env.REPORT_DIR }}/static/npm-audit.json || true
+
+      - name: Upload static analysis evidence
+        uses: actions/upload-artifact@v4
+        with:
+          name: evidence-static-analysis
+          path: ${{ env.REPORT_DIR }}/static/
+          retention-days: 90
+
+  # ─── Checkpoint 2: Unit & Integration Tests ──────────────────────────────────
+  unit-tests:
+    name: "CP2 - Unit & Integration Tests"
+    runs-on: ubuntu-latest
+    needs: static-analysis
+    services:
+      postgres:
+        image: postgres:15
+        env:
+          POSTGRES_PASSWORD: testpass
+          POSTGRES_DB: bankingtest
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: "npm"
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Run unit tests with coverage
+        env:
+          DATABASE_URL: postgresql://postgres:testpass@localhost:5432/bankingtest
+        run: |
+          mkdir -p ${{ env.REPORT_DIR }}/unit
+          npx jest \
+            --coverage \
+            --coverageReporters=json,lcov,html,text \
+            --coverageDirectory=${{ env.REPORT_DIR }}/unit/coverage \
+            --reporters=default,jest-junit \
+            --outputFile=${{ env.REPORT_DIR }}/unit/junit.xml
+
+      - name: Run integration tests
+        env:
+          DATABASE_URL: postgresql://postgres:testpass@localhost:5432/bankingtest
+        run: |
+          npx jest --testPathPattern=integration \
+            --reporters=jest-junit \
+            --outputFile=${{ env.REPORT_DIR }}/unit/integration-junit.xml
+
+      - name: Generate test summary
+        run: |
+          echo "## Unit Test Results" >> $GITHUB_STEP_SUMMARY
+          cat ${{ env.REPORT_DIR }}/unit/junit.xml | python3 -c "
+          import sys, xml.etree.ElementTree as ET
+          tree = ET.parse(sys.stdin)
+          root = tree.getroot()
+          suite = root.find('testsuite') or root
+          print(f'Tests: {suite.get(\"tests\")}, Failures: {suite.get(\"failures\")}, Errors: {suite.get(\"errors\")}')
+          " >> $GITHUB_STEP_SUMMARY
+
+      - name: Upload test evidence
+        uses: actions/upload-artifact@v4
+        with:
+          name: evidence-unit-tests
+          path: ${{ env.REPORT_DIR }}/unit/
+          retention-days: 90
+
+  # ─── Checkpoint 3: Security Validation (OWASP ZAP) ──────────────────────────
+  security-scan:
+    name: "CP3 - OWASP ZAP Security Scan"
+    runs-on: ubuntu-latest
+    needs: unit-tests
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Start application under test
+        run: |
+          npm ci
+          npm start &
+          npx wait-on http://localhost:3000 --timeout 30000
+
+      - name: Run OWASP ZAP baseline scan
+        uses: zaproxy/action-baseline@v0.12.0
+        with:
+          target: "http://localhost:3000"
+          rules_file_name: ".zap/rules.tsv"
+          cmd_options: "-a -j"
+          artifact_name: "zap-baseline-report"
+
+      - name: Run OWASP ZAP full scan (AJAX)
+        uses: zaproxy/action-full-scan@v0.10.0
+        with:
+          target: "http://localhost:3000"
+          artifact_name: "zap-full-report"
+          fail_action: false   # collect evidence even on findings
+
+      - name: Upload ZAP evidence
+        uses: actions/upload-artifact@v4
+        with:
+          name: evidence-security-zap
+          path: |
+            zap-baseline-report.html
+            zap-full-report.html
+            zap-baseline-report.json
+          retention-days: 90
+
+  # ─── Checkpoint 4: Accessibility & Performance ───────────────────────────────
+  accessibility-perf:
+    name: "CP4 - Accessibility & Performance"
+    runs-on: ubuntu-latest
+    needs: unit-tests
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: "npm"
+
+      - name: Install & start app
+        run: |
+          npm ci && npm start &
+          npx wait-on http://localhost:3000
+
+      - name: Lighthouse CI audit
+        run: |
+          npm install -g @lhci/cli
+          mkdir -p ${{ env.REPORT_DIR }}/lighthouse
+          lhci autorun \
+            --collect.url=http://localhost:3000 \
+            --collect.numberOfRuns=3 \
+            --output=json \
+            --outputPath=${{ env.REPORT_DIR }}/lighthouse/lhci-report.json
+
+      - name: axe accessibility check
+        run: |
+          npx axe http://localhost:3000 \
+            --save ${{ env.REPORT_DIR }}/lighthouse/axe-report.json
+
+      - name: Upload accessibility evidence
+        uses: actions/upload-artifact@v4
+        with:
+          name: evidence-accessibility
+          path: ${{ env.REPORT_DIR }}/lighthouse/
+          retention-days: 90
+
+  # ─── Checkpoint 5: Compliance Evidence Compilation ───────────────────────────
+  compile-evidence:
+    name: "CP5 - Compile Validation Dossier"
+    runs-on: ubuntu-latest
+    needs: [static-analysis, unit-tests, security-scan, accessibility-perf]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download all artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: all-evidence/
+
+      - name: Generate consolidated validation report
+        run: |
+          python3 scripts/generate_validation_report.py \
+            --run-id ${{ github.run_id }} \
+            --commit ${{ github.sha }} \
+            --branch ${{ github.ref_name }} \
+            --evidence-dir all-evidence/ \
+            --output validation-dossier.html
+
+      - name: Generate SBOM
+        run: |
+          npx @cyclonedx/cyclonedx-npm --output-file sbom.json
+
+      - name: Upload final compliance dossier
+        uses: actions/upload-artifact@v4
+        with:
+          name: COMPLIANCE-DOSSIER-${{ github.run_id }}
+          path: |
+            validation-dossier.html
+            sbom.json
+            all-evidence/
+          retention-days: 365   # Long-term retention for audit
+
+      - name: Post summary to PR
+        if: github.event_name == 'pull_request'
+        uses: actions/github-script@v7
+        with:
+          script: |
+            github.rest.issues.createComment({
+              issue_number: context.issue.number,
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              body: '## ✅ Validation Evidence Generated\n' +
+                    'Run ID: ${{ github.run_id }}\n' +
+                    'Commit: ${{ github.sha }}\n' +
+                    'All validation artifacts uploaded with 365-day retention.'
+            });
